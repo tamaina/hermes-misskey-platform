@@ -216,6 +216,7 @@ class MisskeyAdapterTests(unittest.TestCase):
         self.assertEqual(ev.media_filenames, ["notes.txt"])
         self.assertEqual(ev.media_text_inlined, [True])
         self.assertEqual(ev.message_type, adapter.MessageType.TEXT)
+        self.assertIn("[Attachment URLs]\n- notes.txt: https://example.social/files/notes.txt", ev.text)
 
     def test_chat_attachment_only_image_is_photo(self):
         msg = {
@@ -268,10 +269,9 @@ class MisskeyAdapterTests(unittest.TestCase):
         }
         _run(self.mk._handle_note_event(note, event="reply"))
         ev = self.mk.handle_message.await_args.args[0]
-        self.assertIn("[Misskey reply chain", ev.text)
-        self.assertIn("最初の投稿", ev.text)
-        self.assertIn("それに返信", ev.text)
-        self.assertLess(ev.text.index("最初の投稿"), ev.text.index("それに返信"))
+        self.assertIn("[Misskey reply chain — ancestor note ids, oldest first: n1 → n2]", ev.text)
+        self.assertNotIn("最初の投稿", ev.text)
+        self.assertNotIn("それに返信", ev.text)
         self.assertIn("最新のリプライ", ev.text)
         self.assertEqual(ev.reply_to_message_id, "n2")
 
@@ -305,6 +305,7 @@ class MisskeyAdapterTests(unittest.TestCase):
         self.assertEqual(ev.media_urls, ["/tmp/cache/doc_q.txt"])
         self.assertEqual(ev.media_text_inlined, [True])
         self.assertEqual(ev.reply_to_message_id, "q1")
+        self.assertIn("[Attachment URLs]\n- quoted.txt: https://example.social/files/quoted.txt", ev.text)
 
     def test_long_note_is_split(self):
         self.mk._reply_ctx["user:userid002"] = {

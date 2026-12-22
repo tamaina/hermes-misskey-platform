@@ -494,6 +494,7 @@ class MisskeyAdapter(BasePlatformAdapter):
         names: List[str] = []
         inlined: List[bool] = []
         injections: List[str] = []
+        links: List[str] = []
         for f in files or []:
             if not isinstance(f, dict):
                 continue
@@ -525,6 +526,7 @@ class MisskeyAdapter(BasePlatformAdapter):
             urls.append(cached.path)
             types.append(cached.media_type)
             names.append(cached.display_name or name)
+            links.append(f"- {name or cached.display_name}: {url}")
             ext = (Path(name).suffix if name else Path(cached.path).suffix).lower()
             did_inline = False
             if ext in _TEXT_INJECT_EXTS and len(data) <= _MAX_TEXT_INJECT_BYTES and not caption_is_command(text):
@@ -537,6 +539,9 @@ class MisskeyAdapter(BasePlatformAdapter):
             inlined.append(did_inline)
         if injections:
             text = "\n\n".join(injections + ([text] if text else []))
+        if links:
+            note = "[Attachment URLs]\n" + "\n".join(links)
+            text = f"{text}\n\n{note}" if text else note
         return text, urls, types, names, inlined
 
     async def _fetch_reply_chain(self, note: Dict[str, Any], limit: int = 6) -> List[Dict[str, Any]]:
@@ -560,21 +565,11 @@ class MisskeyAdapter(BasePlatformAdapter):
         return chain
 
     def _format_reply_chain(self, chain: List[Dict[str, Any]]) -> str:
-        """Render reply ancestors (nearest-first) oldest → newest as a compact context block."""
+        """Compact reply-chain context: ancestor note ids only (oldest → newest), to save context."""
         if not chain:
             return ""
-        lines = ["[Misskey reply chain — earlier notes in this thread, oldest first]"]
-        for n in reversed(chain):
-            u = n.get("user") or {}
-            acct = _acct_of(u, self._instance_host) or str(n.get("userId") or "")
-            body = " ".join(str(n.get("text") or "").split())
-            if len(body) > 300:
-                body = body[:300] + "…"
-            files = n.get("files") if isinstance(n.get("files"), list) else []
-            att = f" [{len(files)} attachment(s)]" if files else ""
-            lines.append(f"- {acct} (note {n.get('id')}): {body}{att}")
-        lines.append("[End of reply chain — the current note is the newest message]")
-        return "\n".join(lines)
+        ids = " → ".join(str(n.get("id") or "?") for n in reversed(chain))
+        return f"[Misskey reply chain — ancestor note ids, oldest first: {ids}]"
 
     @staticmethod
     def _message_type_for(media_types: List[str], has_text: bool) -> MessageType:
@@ -1088,7 +1083,7 @@ def register(ctx) -> None:
             "You are chatting via Misskey, a federated (ActivityPub) microblogging "
             "network. Posts are called notes. Users are written as acct handles: "
             "@username for local users, @username@host for remote users (e.g. "
-            "@alice@example.social). Notes form reply chains (threads): a reply has a replyId pointing at the note it answers, and a renote (with text) is a quote, not a reply. Incoming notes may include a [Misskey reply chain] block (ancestor notes, oldest first) and the quoted note's text/attachments — treat those as the conversation context; your answer is posted as a reply in the same thread. Users can react to notes and chat messages "
+            "@alice@example.social). Notes form reply chains (threads): a reply has a replyId pointing at the note it answers, and a renote (with text) is a quote, not a reply. Incoming notes may include a [Misskey reply chain] line listing ancestor note ids (oldest first; read one with notes/show if you need its text) and the quoted note's text/attachments — treat those as the conversation context; your answer is posted as a reply in the same thread. Users can react to notes and chat messages "
             "with emoji, including custom emoji written as :name:. Misskey renders "
             "light Markdown plus MFM, but tables are NOT supported; plain text "
             "works best (load the misskey-mfm skill for MFM syntax). Keep replies short: long replies are split to the "
