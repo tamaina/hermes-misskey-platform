@@ -191,6 +191,57 @@ class MisskeyAdapterTests(unittest.TestCase):
         self.assertEqual(calls[0]["body"]["toUserId"], "userid002")
         self.assertEqual(calls[0]["body"]["text"], "chat reply")
 
+    def test_chat_attachment_text_is_inlined(self):
+        msg = {
+            "id": "c10",
+            "fromUserId": "userid002",
+            "fromUser": {"id": "userid002", "username": "alice", "host": None},
+            "toUserId": "botid001",
+            "toRoomId": None,
+            "text": "p",
+            "fileId": "f1",
+            "file": {"id": "f1", "name": "notes.txt", "type": "text/plain", "size": 11,
+                     "url": "https://example.social/files/notes.txt"},
+        }
+        cached = SimpleNamespace(path="/tmp/cache/doc_x_notes.txt", media_type="text/plain",
+                                 kind="document", display_name="notes.txt")
+        with patch.object(self.mk, "_fetch_attachment_bytes", AsyncMock(return_value=b"hello world")), \
+             patch.object(adapter, "cache_media_bytes_async", AsyncMock(return_value=cached)):
+            _run(self.mk._handle_chat_message(msg))
+        self.mk.handle_message.assert_awaited_once()
+        ev = self.mk.handle_message.await_args.args[0]
+        self.assertIn("[Content of notes.txt]:\nhello world", ev.text)
+        self.assertEqual(ev.media_urls, ["/tmp/cache/doc_x_notes.txt"])
+        self.assertEqual(ev.media_types, ["text/plain"])
+        self.assertEqual(ev.media_filenames, ["notes.txt"])
+        self.assertEqual(ev.media_text_inlined, [True])
+        self.assertEqual(ev.message_type, adapter.MessageType.TEXT)
+
+    def test_chat_attachment_only_image_is_photo(self):
+        msg = {
+            "id": "c11",
+            "fromUserId": "userid002",
+            "fromUser": {"id": "userid002", "username": "alice", "host": None},
+            "toUserId": "botid001",
+            "toRoomId": None,
+            "text": "",
+            "fileId": "f2",
+            "file": {"id": "f2", "name": "photo.png", "type": "image/png", "size": 123,
+                     "url": "https://example.social/files/photo.png"},
+        }
+        cached = SimpleNamespace(path="/tmp/cache/img_x.jpg", media_type="image/jpeg",
+                                 kind="image", display_name="photo.png")
+        with patch.object(self.mk, "_fetch_attachment_bytes", AsyncMock(return_value=b"\x89PNG")), \
+             patch.object(adapter, "cache_media_bytes_async", AsyncMock(return_value=cached)):
+            _run(self.mk._handle_chat_message(msg))
+        self.mk.handle_message.assert_awaited_once()
+        ev = self.mk.handle_message.await_args.args[0]
+        self.assertEqual(ev.message_type, adapter.MessageType.PHOTO)
+        self.assertEqual(ev.media_urls, ["/tmp/cache/img_x.jpg"])
+        self.assertEqual(ev.media_types, ["image/jpeg"])
+        self.assertEqual(ev.media_text_inlined, [False])
+        self.assertNotIn("[Content of", ev.text)
+
     def test_long_note_is_split(self):
         self.mk._reply_ctx["user:userid002"] = {
             "kind": "note",

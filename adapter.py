@@ -40,9 +40,9 @@ except ImportError:
     AIOHTTP_AVAILABLE = False
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.platforms.base import BasePlatformAdapter, SendResult, cache_media_bytes_async
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
-from gateway.platforms.helpers import MessageDeduplicator, cancel_task
+from gateway.platforms.helpers import MessageDeduplicator, cancel_task, caption_is_command
 from gateway.platforms._shared import (
     extra_or_secret as _extra_or_secret,
     get_scoped_secret as _get_scoped_secret,
@@ -58,6 +58,11 @@ RECONNECT_BACKOFF = [1, 2, 5, 10, 30, 60]
 DEDUP_WINDOW_SECONDS = 300
 DEDUP_MAX_SIZE = 2000
 _TRUTHY = {"1", "true", "yes", "on"}
+# Inbound attachments: text-like documents up to 100KB are inlined into the message text (same
+# contract as the Telegram/Discord/Slack/WhatsApp adapters); downloads are capped at 25MB.
+_TEXT_INJECT_EXTS = {".txt", ".md", ".csv", ".json", ".xml", ".yaml", ".yml", ".log", ".py", ".js", ".ts", ".html", ".css"}
+_MAX_TEXT_INJECT_BYTES = 100 * 1024
+_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 _MAIN_CHANNEL_ID = "main"
 # Public/home/followers mentions get their own chat_id namespace (separate session from a direct
 # note session) so public replies never inherit private conversation history.
@@ -457,6 +462,96 @@ class MisskeyAdapter(BasePlatformAdapter):
 
     # ── Inbound handlers ──────────────────────────────────────────────────
 
+    async def _fetch_attachment_bytes(self, url: str) -> Optional[bytes]:
+        """Download one attachment URL (whole body, capped at 25MB); None on HTTP error or over cap."""
+        if not self._session:
+            return None
+        async with self._session.get(url) as resp:
+            if resp.status >= 400:
+                logger.warning("[%s] Attachment download failed: HTTP %s", self.name, resp.status)
+                return None
+            # StreamReader.read(n) can return a partial chunk, so read the body in a loop.
+            chunks: List[bytes] = []
+            total = 0
+            async for chunk in resp.content.iter_chunked(65536):
+                total += len(chunk)
+                if total > _MAX_ATTACHMENT_BYTES:
+                    return None
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+    async def _prepare_attachments(
+        self, files: List[Dict[str, Any]], text: str,
+    ) -> tuple[str, List[str], List[str], List[str], List[bool]]:
+        """Download inbound attachments into the media cache.
+
+        Returns ``(text, media_urls, media_types, media_filenames, media_text_inlined)``.
+        Text-like documents ≤100KB are inlined into ``text`` and flagged True; images/audio/video/
+        other documents are passed as cached paths for the gateway's media pipeline.
+        """
+        urls: List[str] = []
+        types: List[str] = []
+        names: List[str] = []
+        inlined: List[bool] = []
+        injections: List[str] = []
+        for f in files or []:
+            if not isinstance(f, dict):
+                continue
+            url = f.get("url")
+            name = str(f.get("name") or "")
+            mtype = str(f.get("type") or "")
+            size = f.get("size")
+            if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+                continue
+            if isinstance(size, int) and size > _MAX_ATTACHMENT_BYTES:
+                logger.info("[%s] Skipping attachment %s (%d bytes > cap)", self.name, name or url, size)
+                continue
+            try:
+                data = await self._fetch_attachment_bytes(url)
+            except Exception as e:
+                logger.warning("[%s] Attachment download error for %s: %s", self.name, name or url, e)
+                continue
+            if not data or len(data) > _MAX_ATTACHMENT_BYTES:
+                if data:
+                    logger.info("[%s] Skipping attachment %s (> cap)", self.name, name or url)
+                continue
+            try:
+                cached = await cache_media_bytes_async(data, filename=name, mime_type=mtype)
+            except Exception as e:
+                logger.warning("[%s] Attachment cache error for %s: %s", self.name, name or url, e)
+                continue
+            if cached is None:
+                continue
+            urls.append(cached.path)
+            types.append(cached.media_type)
+            names.append(cached.display_name or name)
+            ext = (Path(name).suffix if name else Path(cached.path).suffix).lower()
+            did_inline = False
+            if ext in _TEXT_INJECT_EXTS and len(data) <= _MAX_TEXT_INJECT_BYTES and not caption_is_command(text):
+                try:
+                    content = data.decode("utf-8-sig", errors="replace")
+                    injections.append(f"[Content of {name or cached.display_name}]:\n{content}")
+                    did_inline = True
+                except Exception as e:
+                    logger.debug("[%s] Text inline failed for %s: %s", self.name, name, e)
+            inlined.append(did_inline)
+        if injections:
+            text = "\n\n".join(injections + ([text] if text else []))
+        return text, urls, types, names, inlined
+
+    @staticmethod
+    def _message_type_for(media_types: List[str], has_text: bool) -> MessageType:
+        if has_text or not media_types:
+            return MessageType.TEXT
+        mime = (media_types[0] or "").lower()
+        if mime.startswith("image/"):
+            return MessageType.PHOTO
+        if mime.startswith("video/"):
+            return MessageType.VIDEO
+        if mime.startswith("audio/"):
+            return MessageType.VOICE
+        return MessageType.DOCUMENT
+
     async def _handle_notification(self, note_or_notif: Dict[str, Any]) -> None:
         ntype = note_or_notif.get("type")
         note = note_or_notif.get("note")
@@ -479,7 +574,8 @@ class MisskeyAdapter(BasePlatformAdapter):
         if not is_dm and visibility not in {"public", "home", "followers"}:
             return
         text = (note.get("text") or "").strip()
-        if not text:
+        files_raw = note.get("files") if isinstance(note.get("files"), list) else []
+        if not text and not files_raw:
             return
 
         acct = _acct_of(user, self._instance_host) or user_id
@@ -520,15 +616,23 @@ class MisskeyAdapter(BasePlatformAdapter):
             user_id_alt=user_id or None,
             message_id=note_id or None,
         )
+        had_text = bool(text)
+        text, media_urls, media_types, media_filenames, media_inlined = await self._prepare_attachments(files_raw, text)
+        if not text:
+            text = "[attachment]"
         event_obj = MessageEvent(
             text=text,
-            message_type=MessageType.TEXT,
+            message_type=self._message_type_for(media_types, has_text=had_text),
             source=source,
             message_id=note_id or uuid.uuid4().hex,
             raw_message=note,
             timestamp=datetime.now(tz=timezone.utc),
             reply_to_message_id=str(note.get("replyId") or "") or None,
             channel_prompt=PUBLIC_REPLY_POLICY if is_public_note else None,
+            media_urls=media_urls,
+            media_types=media_types,
+            media_filenames=media_filenames,
+            media_text_inlined=media_inlined,
         )
         await self.handle_message(event_obj)
 
@@ -546,10 +650,10 @@ class MisskeyAdapter(BasePlatformAdapter):
         if self._me_id and from_id == self._me_id:
             return
         text = (msg.get("text") or "").strip()
-        if not text and not msg.get("fileId"):
+        raw_file = msg.get("file")
+        file_id = msg.get("fileId")
+        if not text and not file_id and not raw_file:
             return
-        if not text:
-            text = "[attachment]"
         acct = _acct_of(from_user, self._instance_host) or from_id
         if not self._is_allowed(acct, from_id):
             logger.debug("[%s] Ignoring chat %s from non-allowlisted user", self.name, msg_id)
@@ -567,13 +671,31 @@ class MisskeyAdapter(BasePlatformAdapter):
             user_id_alt=from_id or None,
             message_id=msg_id or None,
         )
+        files: List[Dict[str, Any]] = []
+        if isinstance(raw_file, dict):
+            files.append(raw_file)
+        elif file_id:
+            try:
+                fetched = await self._api("drive/files/show", {"fileId": file_id})
+                if isinstance(fetched, dict):
+                    files.append(fetched)
+            except Exception as e:
+                logger.debug("[%s] Could not resolve attachment %s: %s", self.name, file_id, e)
+        had_text = bool(text)
+        text, media_urls, media_types, media_filenames, media_inlined = await self._prepare_attachments(files, text)
+        if not text:
+            text = "[attachment]"
         event_obj = MessageEvent(
             text=text,
-            message_type=MessageType.TEXT,
+            message_type=self._message_type_for(media_types, has_text=had_text),
             source=source,
             message_id=msg_id or uuid.uuid4().hex,
             raw_message=msg,
             timestamp=datetime.now(tz=timezone.utc),
+            media_urls=media_urls,
+            media_types=media_types,
+            media_filenames=media_filenames,
+            media_text_inlined=media_inlined,
         )
         await self.handle_message(event_obj)
 
