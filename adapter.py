@@ -539,6 +539,43 @@ class MisskeyAdapter(BasePlatformAdapter):
             text = "\n\n".join(injections + ([text] if text else []))
         return text, urls, types, names, inlined
 
+    async def _fetch_reply_chain(self, note: Dict[str, Any], limit: int = 6) -> List[Dict[str, Any]]:
+        """Walk ``replyId`` ancestors from the note's parent upward; returns nearest-first, max ``limit``."""
+        chain: List[Dict[str, Any]] = []
+        seen = {str(note.get("id") or "")}
+        parent_id = str(note.get("replyId") or "") or None
+        while parent_id and len(chain) < limit:
+            if parent_id in seen:
+                break
+            seen.add(parent_id)
+            try:
+                parent = await self._api("notes/show", {"noteId": parent_id})
+            except Exception as e:
+                logger.debug("[%s] Could not fetch reply ancestor %s: %s", self.name, parent_id, e)
+                break
+            if not isinstance(parent, dict):
+                break
+            chain.append(parent)
+            parent_id = str(parent.get("replyId") or "") or None
+        return chain
+
+    def _format_reply_chain(self, chain: List[Dict[str, Any]]) -> str:
+        """Render reply ancestors (nearest-first) oldest → newest as a compact context block."""
+        if not chain:
+            return ""
+        lines = ["[Misskey reply chain — earlier notes in this thread, oldest first]"]
+        for n in reversed(chain):
+            u = n.get("user") or {}
+            acct = _acct_of(u, self._instance_host) or str(n.get("userId") or "")
+            body = " ".join(str(n.get("text") or "").split())
+            if len(body) > 300:
+                body = body[:300] + "…"
+            files = n.get("files") if isinstance(n.get("files"), list) else []
+            att = f" [{len(files)} attachment(s)]" if files else ""
+            lines.append(f"- {acct} (note {n.get('id')}): {body}{att}")
+        lines.append("[End of reply chain — the current note is the newest message]")
+        return "\n".join(lines)
+
     @staticmethod
     def _message_type_for(media_types: List[str], has_text: bool) -> MessageType:
         if has_text or not media_types:
@@ -575,7 +612,8 @@ class MisskeyAdapter(BasePlatformAdapter):
             return
         text = (note.get("text") or "").strip()
         files_raw = note.get("files") if isinstance(note.get("files"), list) else []
-        if not text and not files_raw:
+        quoted = note.get("renote") if isinstance(note.get("renote"), dict) else None
+        if not text and not files_raw and not quoted:
             return
 
         acct = _acct_of(user, self._instance_host) or user_id
@@ -616,8 +654,24 @@ class MisskeyAdapter(BasePlatformAdapter):
             user_id_alt=user_id or None,
             message_id=note_id or None,
         )
+        # Quote (renote) → quoted note's text + attachments; reply → ancestor chain as context.
+        quote_note = quoted
+        quote_text = ""
+        quote_own = False
+        quote_files: List[Dict[str, Any]] = []
+        if quote_note is not None:
+            quote_text = str(quote_note.get("text") or "").strip()
+            q_user = quote_note.get("user") or {}
+            q_uid = str(quote_note.get("userId") or q_user.get("id") or "")
+            quote_own = bool(self._me_id and q_uid == self._me_id)
+            quote_files = quote_note.get("files") if isinstance(quote_note.get("files"), list) else []
+        reply_id = str(note.get("replyId") or "") or None
+        chain = await self._fetch_reply_chain(note) if reply_id else []
+        chain_block = self._format_reply_chain(chain)
         had_text = bool(text)
-        text, media_urls, media_types, media_filenames, media_inlined = await self._prepare_attachments(files_raw, text)
+        text, media_urls, media_types, media_filenames, media_inlined = await self._prepare_attachments(files_raw + quote_files, text)
+        if chain_block:
+            text = f"{chain_block}\n\n{text}" if text else chain_block
         if not text:
             text = "[attachment]"
         event_obj = MessageEvent(
@@ -627,7 +681,9 @@ class MisskeyAdapter(BasePlatformAdapter):
             message_id=note_id or uuid.uuid4().hex,
             raw_message=note,
             timestamp=datetime.now(tz=timezone.utc),
-            reply_to_message_id=str(note.get("replyId") or "") or None,
+            reply_to_message_id=reply_id or (str(quote_note.get("id")) if quote_note else None),
+            reply_to_text=quote_text or None,
+            reply_to_is_own_message=quote_own,
             channel_prompt=PUBLIC_REPLY_POLICY if is_public_note else None,
             media_urls=media_urls,
             media_types=media_types,
@@ -1032,7 +1088,7 @@ def register(ctx) -> None:
             "You are chatting via Misskey, a federated (ActivityPub) microblogging "
             "network. Posts are called notes. Users are written as acct handles: "
             "@username for local users, @username@host for remote users (e.g. "
-            "@alice@example.social). Users can react to notes and chat messages "
+            "@alice@example.social). Notes form reply chains (threads): a reply has a replyId pointing at the note it answers, and a renote (with text) is a quote, not a reply. Incoming notes may include a [Misskey reply chain] block (ancestor notes, oldest first) and the quoted note's text/attachments — treat those as the conversation context; your answer is posted as a reply in the same thread. Users can react to notes and chat messages "
             "with emoji, including custom emoji written as :name:. Misskey renders "
             "light Markdown plus MFM, but tables are NOT supported; plain text "
             "works best (load the misskey-mfm skill for MFM syntax). Keep replies short: long replies are split to the "

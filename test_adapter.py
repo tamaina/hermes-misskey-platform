@@ -242,6 +242,70 @@ class MisskeyAdapterTests(unittest.TestCase):
         self.assertEqual(ev.media_text_inlined, [False])
         self.assertNotIn("[Content of", ev.text)
 
+    def test_note_reply_chain_is_included(self):
+        parents = {
+            "n1": {"id": "n1", "userId": "userid003",
+                   "user": {"id": "userid003", "username": "bob", "host": None}, "text": "最初の投稿"},
+            "n2": {"id": "n2", "userId": "userid002",
+                   "user": {"id": "userid002", "username": "alice", "host": None},
+                   "text": "それに返信", "replyId": "n1"},
+        }
+
+        async def fake_api(endpoint, body=None):
+            if endpoint == "notes/show":
+                return parents.get(body["noteId"])
+            return {}
+
+        self.mk._api = fake_api
+        note = {
+            "id": "n3",
+            "userId": "userid002",
+            "user": {"id": "userid002", "username": "alice", "host": None},
+            "visibility": "specified",
+            "text": "最新のリプライ",
+            "replyId": "n2",
+            "visibleUserIds": ["botid001", "userid002"],
+        }
+        _run(self.mk._handle_note_event(note, event="reply"))
+        ev = self.mk.handle_message.await_args.args[0]
+        self.assertIn("[Misskey reply chain", ev.text)
+        self.assertIn("最初の投稿", ev.text)
+        self.assertIn("それに返信", ev.text)
+        self.assertLess(ev.text.index("最初の投稿"), ev.text.index("それに返信"))
+        self.assertIn("最新のリプライ", ev.text)
+        self.assertEqual(ev.reply_to_message_id, "n2")
+
+    def test_note_quote_includes_quoted_text_and_attachment(self):
+        quoted = {
+            "id": "q1",
+            "userId": "userid003",
+            "user": {"id": "userid003", "username": "bob", "host": None},
+            "text": "引用元の本文",
+            "files": [{"name": "quoted.txt", "type": "text/plain", "size": 5,
+                       "url": "https://example.social/files/quoted.txt"}],
+        }
+        note = {
+            "id": "n4",
+            "userId": "userid002",
+            "user": {"id": "userid002", "username": "alice", "host": None},
+            "visibility": "specified",
+            "text": "これ引用",
+            "renote": quoted,
+            "renoteId": "q1",
+            "visibleUserIds": ["botid001", "userid002"],
+        }
+        cached = SimpleNamespace(path="/tmp/cache/doc_q.txt", media_type="text/plain",
+                                 kind="document", display_name="quoted.txt")
+        with patch.object(self.mk, "_fetch_attachment_bytes", AsyncMock(return_value=b"hello")), \
+             patch.object(adapter, "cache_media_bytes_async", AsyncMock(return_value=cached)):
+            _run(self.mk._handle_note_event(note, event="mention"))
+        ev = self.mk.handle_message.await_args.args[0]
+        self.assertEqual(ev.reply_to_text, "引用元の本文")
+        self.assertIn("[Content of quoted.txt]:\nhello", ev.text)
+        self.assertEqual(ev.media_urls, ["/tmp/cache/doc_q.txt"])
+        self.assertEqual(ev.media_text_inlined, [True])
+        self.assertEqual(ev.reply_to_message_id, "q1")
+
     def test_long_note_is_split(self):
         self.mk._reply_ctx["user:userid002"] = {
             "kind": "note",

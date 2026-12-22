@@ -7,6 +7,7 @@ It connects to a Misskey instance using the REST API (outgoing) and the streamin
 - receives **direct notes** (visibility `specified`) and replies in the same thread with the same visibility / visible users;
 - receives **personal chat** messages (Misskey chat, 1:1 only — room chats are ignored) and replies in chat;
 - **inbound attachments**: files on chat messages and notes are downloaded into Hermes' media cache (≤25 MB) — text-like documents (`.txt`, `.md`, `.csv`, `.json`, …) up to 100 KB are inlined into the message text, images/audio/video/other files are passed as cached paths to the media pipeline;
+- **quotes and reply chains**: a quoted note (`renote`) contributes its text and attachments as reply context, and a reply's ancestor chain (up to 6 notes) is prepended as a `[Misskey reply chain]` block;
 - optionally handles public, home, or followers **@mentions** (off by default);
 - **public reply mode** for those mentions: an isolated session (`pub:<userId>`), an ephemeral system prompt that restricts answers to public information, and a small read-only toolset (web, image URLs, todo, the MFM skill);
 - enforces a **required allowlist** at the adapter level (fails closed when empty);
