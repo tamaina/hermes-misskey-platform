@@ -241,6 +241,10 @@ class MisskeyAdapter(BasePlatformAdapter):
             extra.get("reactions", _get_scoped_secret("MISSKEY_REACTIONS", "true"))
         )
         self._note_reactions_ok = True  # flips off if the token lacks write:reactions
+        self._instant_ack = _truthy(
+            extra.get("instant_ack", _get_scoped_secret("MISSKEY_INSTANT_ACK", "false"))
+        )
+        self._last_ack_ts: Dict[str, float] = {}
 
     @property
     def name(self) -> str:
@@ -688,7 +692,9 @@ class MisskeyAdapter(BasePlatformAdapter):
             quote_files = quote_note.get("files") if isinstance(quote_note.get("files"), list) else []
         reply_id = str(note.get("replyId") or "") or None
         chain = await self._fetch_reply_chain(note) if reply_id else []
-        chain_block = self._format_reply_chain(chain)
+        # Never prepend the chain block to a slash command: the gateway recognises a command only
+        # when the text starts with "/", and "/approve" in a reply must reach the approval handler.
+        chain_block = self._format_reply_chain(chain) if not text.startswith("/") else ""
         had_text = bool(text)
         text, media_urls, media_types, media_filenames, media_inlined = await self._prepare_attachments(files_raw + quote_files, text)
         if chain_block:

@@ -322,6 +322,32 @@ class MisskeyAdapterTests(unittest.TestCase):
         self.assertEqual(ev.text, "/approve")
         self.assertEqual(ev.get_command(), "approve")
 
+    def test_note_reply_command_has_no_chain_prefix(self):
+        self.mk._me = {"id": "botid001", "username": "bot", "host": None}
+
+        async def fake_api(endpoint, body=None):
+            if endpoint == "notes/show":
+                return {"id": "n0", "userId": "botid001",
+                        "user": {"id": "botid001", "username": "bot", "host": None},
+                        "text": "approve this?"}
+            return {}
+
+        self.mk._api = fake_api
+        note = {
+            "id": "n7",
+            "userId": "userid002",
+            "user": {"id": "userid002", "username": "alice", "host": None},
+            "visibility": "specified",
+            "text": "@bot /approve",
+            "replyId": "n0",
+            "visibleUserIds": ["botid001", "userid002"],
+        }
+        _run(self.mk._handle_note_event(note, event="reply"))
+        ev = self.mk.handle_message.await_args.args[0]
+        self.assertEqual(ev.text, "/approve")
+        self.assertEqual(ev.get_command(), "approve")
+        self.assertNotIn("reply chain", ev.text)
+
     def test_note_other_user_mention_is_kept(self):
         self.mk._me = {"id": "botid001", "username": "bot", "host": None}
         note = {
