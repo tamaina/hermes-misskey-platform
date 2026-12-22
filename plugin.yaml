@@ -31,6 +31,10 @@ optional_env:
     description: "Also handle @mentions in public/home notes (default: false)"
     prompt: "Listen to public mentions? (true/false)"
     password: false
+  - name: MISSKEY_GROUP_ALLOWED_CHATS
+    description: "Chat ids (comma-separated, or *) authorized for channel scope = public/home/followers mentions. DMs still use MISSKEY_ALLOWED_USERS"
+    prompt: "Public-mention allowlist (e.g. *)"
+    password: false
   - name: MISSKEY_HOME_CHANNEL
     description: "chat_id for cron / notification delivery (chat:<userId> or user:<userId>)"
     prompt: "Home channel chat_id"

@@ -7,6 +7,7 @@ It connects to a Misskey instance using the REST API (outgoing) and the streamin
 - receives **direct notes** (visibility `specified`) and replies in the same thread with the same visibility / visible users;
 - receives **personal chat** messages (Misskey chat, 1:1 only — room chats are ignored) and replies in chat;
 - optionally handles public, home, or followers **@mentions** (off by default);
+- **public reply mode** for those mentions: an isolated session (`pub:<userId>`), an ephemeral system prompt that restricts answers to public information, and a small read-only toolset (web, image URLs, todo, the MFM skill);
 - enforces a **required allowlist** at the adapter level (fails closed when empty);
 - ignores its own notes/messages (loop guard), de-duplicates events;
 - reconnects the stream with backoff (1, 2, 5, 10, 30, 60 s);
@@ -42,6 +43,7 @@ Then set the environment variables below (e.g. in the Hermes `.env` file) and re
 | `MISSKEY_ALLOWED_USERS` | **yes** | Comma-separated `user@host` accounts allowed to talk to the bot, e.g. `alice@example.social`. **If empty, nobody is accepted** and a warning is logged on connect. |
 | `MISSKEY_ALLOW_ALL_USERS` | no | `true` to disable the allowlist (development only; not recommended). |
 | `MISSKEY_LISTEN_MENTIONS` | no | `true` to also handle @mentions in public, home, or followers notes. Default `false`. |
+| `MISSKEY_GROUP_ALLOWED_CHATS` | no | Chat ids (comma-separated, or `*`) authorized for channel scope, i.e. public/home/followers mentions. Leave unset to let only `MISSKEY_ALLOWED_USERS` talk to the bot in public. |
 | `MISSKEY_HOME_CHANNEL` | no | Target for cron / notification delivery: `chat:<userId>` (chat) or `user:<userId>` (direct note). |
 | `MISSKEY_HOME_CHANNEL_NAME` | no | Display name for the home channel. |
 | `MISSKEY_MAX_NOTE_LENGTH` | no | Override note character limit (default: instance `maxNoteTextLength`, else 3000). |
@@ -72,8 +74,10 @@ Create the token (Settings → API, or an app) with these permissions:
 
 - **Use a dedicated bot account**, not your personal account. The agent can post as this account.
 - **The allowlist is required.** There is no built-in default user; an empty `MISSKEY_ALLOWED_USERS` means the bot accepts no one (fail closed). Local users may be listed as `alice@example.social` (or bare `alice` for the bot's own instance).
-- **Public mention listening is off by default.** Only direct (`specified`) notes and personal chat are handled unless you set `MISSKEY_LISTEN_MENTIONS=true`. Even then, the allowlist still applies.
-- Replies to direct notes keep `specified` visibility and are only visible to the original participants.
+- **Public mention listening is off by default.** Only direct (`specified`) notes and personal chat are handled unless you set `MISSKEY_LISTEN_MENTIONS=true`.
+- **Who may talk to the bot in public** is decided by the gateway allowlist: set `MISSKEY_GROUP_ALLOWED_CHATS=*` to answer any user's public mention, or leave it unset to admit only `MISSKEY_ALLOWED_USERS`. DMs and personal chat always require `MISSKEY_ALLOWED_USERS`.
+- **Public reply mode** (public/home/followers mentions) isolates the conversation in its own session (`pub:<userId>`), injects an ephemeral system prompt that limits answers to model knowledge and public web information (no personal data, schedules, machine setup, tokens, local paths or private repositories), and restricts tools: `toolsets_for_source` returns `web`, `vision`, `todo`, `skills` and `no_mcp`, and a `pre_tool_call` hook blocks every tool except `web_search`, `web_extract`, `vision_analyze` (http(s) image URLs only), `todo_list`, `skills_list` and `skill_view` for `misskey-mfm`. Terminal, file, browser, memory, session search, skill editing, MCP and mobile-device tools stay blocked.
+- Replies to direct notes keep `specified` visibility and are only visible to the original participants; public mentions are answered with the same visibility as the incoming note.
 - The token is sent only to your instance (in API bodies and the streaming URL query) and is never written to logs; lock files store only a hash fingerprint.
 
 ## Limitations
@@ -107,4 +111,6 @@ Hermes Agent を Misskey（および互換フォーク）から操作するた�
 - `MISSKEY_TOKEN`・`MISSKEY_INSTANCE_URL`・`MISSKEY_ALLOWED_USERS` は**必須**です。許可リストが空の場合は誰も受け付けません（フェイルクローズ）。
 - トークン権限: `read:account`, `write:notes`, `read:notifications`, `read:chat`, `write:chat`。
 - 専用の Bot アカウントを使ってください。公開メンションへの反応はデフォルトで無効です（`MISSKEY_LISTEN_MENTIONS=true` で有効化）。
+- 公開メンションを誰からでも受け付けるには `MISSKEY_GROUP_ALLOWED_CHATS=*` を設定します（未設定なら `MISSKEY_ALLOWED_USERS` のみ）。DM・個人チャットは常に `MISSKEY_ALLOWED_USERS` が必要です。
+- 公開メンションへの返信は「公開リプライモード」になります：専用セッション（`pub:<userId>`）に隔離され、公開情報だけを根拠にする一時システムプロンプトが注入され、使えるツールは Web 検索・ページ取得・画像URL確認・ToDo・MFM スキル参照だけに制限されます（`toolsets_for_source` と `pre_tool_call` フックの二重制限）。
 - 動作確認は Misskey 互換インスタンス 1 つ（9000.0.0-beta.10）のみです。チャット機能はインスタンスの設定に依存します。

@@ -299,17 +299,19 @@ class MisskeyAdapterTests(unittest.TestCase):
         self.assertTrue(any("MISSKEY_ALLOWED_USERS is empty" in m for m in cm.output))
 
     def test_missing_instance_url_fails(self):
-        mk = self._fresh({"token": "t", "allowed_users": ["alice@example.social"]})
-        self.assertEqual(mk._instance_url, "")
-        mk._fail = MagicMock(return_value=False)
-        with self.assertLogs(adapter.logger, level="WARNING") as cm:
-            self.assertFalse(_run(mk.connect()))
-        self.assertTrue(any("MISSKEY_INSTANCE_URL is required" in m for m in cm.output))
-        mk._fail.assert_called_once()
-        self.assertEqual(mk._fail.call_args.args[0], "not_configured")
-        with patch.object(adapter, "_get_scoped_secret", return_value=""):
-            self.assertFalse(adapter.validate_config(SimpleNamespace(extra={"token": "t"})))
-            self.assertFalse(adapter.is_connected(SimpleNamespace(extra={"token": "t"})))
+        # Hermetic: importing Hermes may load ~/.hermes/.env into os.environ.
+        with patch.dict(os.environ, {"MISSKEY_INSTANCE_URL": "", "MISSKEY_TOKEN": ""}):
+            mk = self._fresh({"token": "t", "allowed_users": ["alice@example.social"]})
+            self.assertEqual(mk._instance_url, "")
+            mk._fail = MagicMock(return_value=False)
+            with self.assertLogs(adapter.logger, level="WARNING") as cm:
+                self.assertFalse(_run(mk.connect()))
+            self.assertTrue(any("MISSKEY_INSTANCE_URL is required" in m for m in cm.output))
+            mk._fail.assert_called_once()
+            self.assertEqual(mk._fail.call_args.args[0], "not_configured")
+            with patch.object(adapter, "_get_scoped_secret", return_value=""):
+                self.assertFalse(adapter.validate_config(SimpleNamespace(extra={"token": "t"})))
+                self.assertFalse(adapter.is_connected(SimpleNamespace(extra={"token": "t"})))
 
     def test_env_enablement_requires_instance_url(self):
         def fake_secret(name, default=""):
@@ -321,6 +323,115 @@ class MisskeyAdapterTests(unittest.TestCase):
         self.assertFalse(hasattr(adapter, "DEFAULT_ALLOWED_USER"))
         self.assertFalse(hasattr(adapter, "DEFAULT_INSTANCE_URL"))
         self.assertEqual(adapter._normalize_base_url(""), "")
+
+    # ── Public replies ───────────────────────────────────────────────────
+
+    def _public_mention(self, note_id="n5", user_id="userid002", username="alice", visibility="public"):
+        return {
+            "id": note_id,
+            "userId": user_id,
+            "user": {"id": user_id, "username": username, "host": None, "name": "Alice"},
+            "visibility": visibility,
+            "text": "@bot what model are you?",
+            "visibleUserIds": [],
+        }
+
+    def test_public_mention_isolated_session_and_policy(self):
+        mk = self._fresh({"token": "t", "instance_url": "https://example.social",
+                          "allowed_users": ["alice@example.social"], "listen_mentions": True})
+        _run(mk._handle_note_event(self._public_mention(), event="mention"))
+        mk.handle_message.assert_awaited_once()
+        ev = mk.handle_message.await_args.args[0]
+        self.assertEqual(ev.source.chat_id, "pub:userid002")
+        self.assertEqual(ev.source.chat_type, "channel")
+        self.assertEqual(ev.channel_prompt, adapter.PUBLIC_REPLY_POLICY)
+        ctx = mk._reply_ctx["pub:userid002"]
+        self.assertEqual(ctx["visibility"], "public")
+        self.assertTrue(ctx["public"])
+
+    def test_public_mention_not_gated_by_adapter_allowlist(self):
+        # Public mentions are authorized by the gateway (MISSKEY_GROUP_ALLOWED_CHATS), not here.
+        mk = self._fresh({"token": "t", "instance_url": "https://example.social",
+                          "allowed_users": ["alice@example.social"], "listen_mentions": True})
+        _run(mk._handle_note_event(self._public_mention(user_id="userid003", username="mallory"),
+                                   event="mention"))
+        mk.handle_message.assert_awaited_once()
+
+    def test_public_mention_replies_publicly(self):
+        mk = self._fresh({"token": "t", "instance_url": "https://example.social",
+                          "allowed_users": ["alice@example.social"], "listen_mentions": True})
+        _run(mk._handle_note_event(self._public_mention(note_id="n6"), event="mention"))
+        calls = []
+
+        async def fake_api(endpoint, body=None):
+            calls.append({"endpoint": endpoint, "body": dict(body or {})})
+            return {"createdNote": {"id": "reply-pub"}}
+
+        mk._api = fake_api
+        mk._session = MagicMock()
+        result = _run(mk.send("pub:userid002", "public reply"))
+        self.assertTrue(result.success)
+        body = calls[0]["body"]
+        self.assertEqual(body["visibility"], "public")
+        self.assertEqual(body["replyId"], "n6")
+        self.assertNotIn("visibleUserIds", body)
+
+    def test_dm_note_has_no_public_policy(self):
+        _run(self.mk._handle_note_event(self._dm(), event="mention"))
+        ev = self.mk.handle_message.await_args.args[0]
+        self.assertIsNone(ev.channel_prompt)
+        self.assertFalse(self.mk._reply_ctx["user:userid002"]["public"])
+
+    def test_toolsets_for_source_public_vs_private(self):
+        mk = self.mk
+        pub = SimpleNamespace(chat_id="pub:userid002", chat_type="channel")
+        dm = SimpleNamespace(chat_id="chat:userid002", chat_type="dm")
+        self.assertEqual(mk.toolsets_for_source(pub), adapter.PUBLIC_REPLY_TOOLSETS)
+        self.assertIsNone(mk.toolsets_for_source(dm))
+        self.assertIsNone(mk.toolsets_for_source(SimpleNamespace(chat_id="user:userid002", chat_type="dm")))
+        self.assertEqual(mk.toolsets_for_source(SimpleNamespace(chat_id="x", chat_type="channel")),
+                         adapter.PUBLIC_REPLY_TOOLSETS)
+
+    def test_pre_tool_call_blocks_non_public_tools_in_public_sessions(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "sessions").mkdir()
+            index = {
+                "agent:main:misskey:channel:pub:userid002": {"session_id": "sid-public"},
+                "agent:main:misskey:dm:chat:userid002": {"session_id": "sid-dm"},
+                "agent:main:discord:thread:1": {"session_id": "sid-discord"},
+            }
+            (Path(td) / "sessions" / "sessions.json").write_text(json.dumps(index), encoding="utf-8")
+            with patch.dict(os.environ, {"HERMES_HOME": td}):
+                adapter._SESSION_INDEX_CACHE.update({"sig": None, "public": {}})
+                hook = adapter._pre_tool_call_hook
+                blocked = hook(tool_name="terminal", session_id="sid-public")
+                self.assertEqual(blocked["action"], "block")
+                self.assertIn("terminal", blocked["message"])
+                # Allowed public-safe tools.
+                for name in ("web_search", "web_extract", "todo_list", "skills_list"):
+                    self.assertIsNone(hook(tool_name=name, session_id="sid-public"))
+                self.assertIsNone(hook(tool_name="vision_analyze", session_id="sid-public",
+                                       args={"image_url": "https://example.com/a.png"}))
+                self.assertIsNone(hook(tool_name="skill_view", session_id="sid-public",
+                                       args={"name": "misskey-mfm"}))
+                # Blocked: local image paths, private skills, skill edits, MCP, memory.
+                self.assertEqual(hook(tool_name="vision_analyze", session_id="sid-public",
+                                      args={"image_url": "/home/user/shot.png"})["action"], "block")
+                self.assertEqual(hook(tool_name="skill_view", session_id="sid-public",
+                                      args={"name": "some-private-skill"})["action"], "block")
+                self.assertEqual(hook(tool_name="skill_manage", session_id="sid-public",
+                                      args={"action": "patch", "name": "misskey-mfm"})["action"], "block")
+                self.assertEqual(hook(tool_name="mcp__misskey__call_api_write_notes", session_id="sid-public")["action"],
+                                 "block")
+                self.assertEqual(hook(tool_name="memory", session_id="sid-public")["action"], "block")
+                # Private sessions untouched.
+                self.assertIsNone(hook(tool_name="terminal", session_id="sid-dm"))
+                self.assertIsNone(hook(tool_name="terminal", session_id="sid-discord"))
+                self.assertIsNone(hook(tool_name="terminal", session_id="sid-unknown"))
+        adapter._SESSION_INDEX_CACHE.update({"sig": None, "public": {}})
 
 
 if __name__ == "__main__":
