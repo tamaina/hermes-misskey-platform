@@ -307,6 +307,35 @@ class MisskeyAdapterTests(unittest.TestCase):
         self.assertEqual(ev.reply_to_message_id, "q1")
         self.assertIn("[Attachment URLs]\n- quoted.txt: https://example.social/files/quoted.txt", ev.text)
 
+    def test_note_leading_self_mention_is_stripped(self):
+        self.mk._me = {"id": "botid001", "username": "bot", "host": None}
+        note = {
+            "id": "n5",
+            "userId": "userid002",
+            "user": {"id": "userid002", "username": "alice", "host": None},
+            "visibility": "specified",
+            "text": "@bot /approve",
+            "visibleUserIds": ["botid001", "userid002"],
+        }
+        _run(self.mk._handle_note_event(note, event="reply"))
+        ev = self.mk.handle_message.await_args.args[0]
+        self.assertEqual(ev.text, "/approve")
+        self.assertEqual(ev.get_command(), "approve")
+
+    def test_note_other_user_mention_is_kept(self):
+        self.mk._me = {"id": "botid001", "username": "bot", "host": None}
+        note = {
+            "id": "n6",
+            "userId": "userid002",
+            "user": {"id": "userid002", "username": "alice", "host": None},
+            "visibility": "specified",
+            "text": "@nya@misskey.vip hello",
+            "visibleUserIds": ["botid001", "userid002"],
+        }
+        _run(self.mk._handle_note_event(note, event="reply"))
+        ev = self.mk.handle_message.await_args.args[0]
+        self.assertEqual(ev.text, "@nya@misskey.vip hello")
+
     def test_long_note_is_split(self):
         self.mk._reply_ctx["user:userid002"] = {
             "kind": "note",

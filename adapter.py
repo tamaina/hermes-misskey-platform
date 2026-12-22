@@ -544,6 +544,31 @@ class MisskeyAdapter(BasePlatformAdapter):
             text = f"{text}\n\n{note}" if text else note
         return text, urls, types, names, inlined
 
+    def _strip_self_mention(self, text: str) -> str:
+        """Drop leading @-mentions of this bot from a note text.
+
+        Misskey inserts ``@bot `` automatically when replying, so a reply carrying ``/approve``
+        arrives as ``@bot /approve`` and the gateway's slash-command detection (text starts with
+        ``/``) never sees it. Only the bot's own mention is removed; other mentions stay.
+        """
+        if not text.startswith("@"):
+            return text
+        me = self._me or {}
+        username = str(me.get("username") or "").lower()
+        acct = str(self._me_acct or "").lower()
+        names = {f"@{username}"} if username else set()
+        if acct:
+            names.add(f"@{acct}")
+        if not names:
+            return text
+        rest = text
+        while rest.startswith("@"):
+            m = re.match(r"@[^\s:：,，]+", rest)
+            if not m or m.group(0).lower() not in names:
+                break
+            rest = rest[m.end():].lstrip()
+        return rest
+
     async def _fetch_reply_chain(self, note: Dict[str, Any], limit: int = 6) -> List[Dict[str, Any]]:
         """Walk ``replyId`` ancestors from the note's parent upward; returns nearest-first, max ``limit``."""
         chain: List[Dict[str, Any]] = []
@@ -606,6 +631,7 @@ class MisskeyAdapter(BasePlatformAdapter):
         if not is_dm and visibility not in {"public", "home", "followers"}:
             return
         text = (note.get("text") or "").strip()
+        text = self._strip_self_mention(text)
         files_raw = note.get("files") if isinstance(note.get("files"), list) else []
         quoted = note.get("renote") if isinstance(note.get("renote"), dict) else None
         if not text and not files_raw and not quoted:
