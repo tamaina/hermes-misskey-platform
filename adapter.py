@@ -672,15 +672,10 @@ class MisskeyAdapter(BasePlatformAdapter):
 
         reply_id = str(note.get("replyId") or "") or None
         chain = await self._fetch_reply_chain(note) if reply_id else []
-        # A reply that is not part of a thread with the bot is a fresh conversation: key its
-        # session on the thread root note so it does not get mixed into the user's ongoing chat.
-        thread_id: Optional[str] = None
-        if reply_id and not any(
-            str(n.get("userId") or (n.get("user") or {}).get("id") or "") == self._me_id
-            for n in chain
-        ):
-            root = chain[-1] if chain else None
-            thread_id = str((root or {}).get("id") or reply_id)
+        # One session per conversation thread: a note without a parent starts a new chat (its own
+        # session), and replies share the session of their thread root (oldest ancestor note).
+        root = chain[-1] if chain else None
+        thread_id: Optional[str] = str((root or {}).get("id") or reply_id or note_id) or None
 
         source = self.build_source(
             chat_id=chat_id,

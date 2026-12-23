@@ -275,6 +275,19 @@ class MisskeyAdapterTests(unittest.TestCase):
         self.assertIn("最新のリプライ", ev.text)
         self.assertEqual(ev.reply_to_message_id, "n2")
 
+    def test_note_without_parent_starts_new_thread(self):
+        note = {
+            "id": "n9",
+            "userId": "userid002",
+            "user": {"id": "userid002", "username": "alice", "host": None},
+            "visibility": "specified",
+            "text": "新しい話題",
+            "visibleUserIds": ["botid001", "userid002"],
+        }
+        _run(self.mk._handle_note_event(note, event="specified"))
+        ev = self.mk.handle_message.await_args.args[0]
+        self.assertEqual(ev.source.thread_id, "n9")
+
     def test_note_reply_without_bot_ancestor_starts_new_thread(self):
         parents = {
             "n1": {"id": "n1", "userId": "userid003",
@@ -303,7 +316,7 @@ class MisskeyAdapterTests(unittest.TestCase):
         ev = self.mk.handle_message.await_args.args[0]
         self.assertEqual(ev.source.thread_id, "n1")
 
-    def test_note_reply_in_bot_thread_keeps_session(self):
+    def test_note_reply_in_bot_thread_uses_thread_root(self):
         parents = {
             "b1": {"id": "b1", "userId": "botid001",
                    "user": {"id": "botid001", "username": "bot", "host": None}, "text": "ボットの返信"},
@@ -326,7 +339,7 @@ class MisskeyAdapterTests(unittest.TestCase):
         }
         _run(self.mk._handle_note_event(note, event="reply"))
         ev = self.mk.handle_message.await_args.args[0]
-        self.assertIsNone(ev.source.thread_id)
+        self.assertEqual(ev.source.thread_id, "b1")
 
     def test_note_quote_includes_quoted_text_and_attachment(self):
         quoted = {
