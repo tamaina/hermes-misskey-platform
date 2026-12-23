@@ -694,7 +694,7 @@ class MisskeyAdapterTests(unittest.TestCase):
                 self.assertEqual(blocked["action"], "block")
                 self.assertIn("terminal", blocked["message"])
                 # Allowed public-safe tools.
-                for name in ("web_search", "web_extract", "todo_list", "skills_list"):
+                for name in ("web_search", "web_extract", "todo_list", "skills_list", "misskey_note_show"):
                     self.assertIsNone(hook(tool_name=name, session_id="sid-public"))
                 self.assertIsNone(hook(tool_name="vision_analyze", session_id="sid-public",
                                        args={"image_url": "https://example.com/a.png"}))
@@ -715,6 +715,94 @@ class MisskeyAdapterTests(unittest.TestCase):
                 self.assertIsNone(hook(tool_name="terminal", session_id="sid-discord"))
                 self.assertIsNone(hook(tool_name="terminal", session_id="sid-unknown"))
         adapter._SESSION_INDEX_CACHE.update({"sig": None, "public": {}})
+
+    # ── Read-only note reader (public API, no token) ─────────────────────
+
+    def test_public_toolsets_include_note_show(self):
+        self.assertIn(adapter.NOTE_SHOW_TOOLSET, adapter.PUBLIC_REPLY_TOOLSETS)
+        self.assertIn(adapter.NOTE_SHOW_TOOL, adapter.PUBLIC_REPLY_TOOLS)
+
+    def test_note_show_payload_is_compact(self):
+        note = {
+            "id": "n1",
+            "createdAt": "2026-12-23T09:58:31.787Z",
+            "user": {"id": "u1", "username": "alice", "host": None},
+            "text": "hello",
+            "cw": None,
+            "visibility": "public",
+            "replyId": "n0",
+            "renoteId": None,
+            "files": [{"name": "a.png", "type": "image/png", "url": "https://example.social/files/a.png", "id": "f1"}],
+            "renote": {"id": "n2", "text": "quoted", "user": {"id": "u2", "username": "bob", "host": "remote.example"}},
+        }
+        out = adapter._note_show_payload(note, "https://example.social")
+        self.assertEqual(out["id"], "n1")
+        self.assertEqual(out["user"], "alice@example.social")
+        self.assertEqual(out["text"], "hello")
+        self.assertEqual(out["replyId"], "n0")
+        self.assertEqual(out["files"][0]["url"], "https://example.social/files/a.png")
+        self.assertEqual(out["renote"]["user"], "bob@remote.example")
+        self.assertNotIn("textTruncated", out)
+        long_note = {**note, "text": "x" * (adapter.NOTE_SHOW_MAX_TEXT + 5)}
+        out2 = adapter._note_show_payload(long_note, "https://example.social")
+        self.assertTrue(out2["textTruncated"])
+        self.assertEqual(len(out2["text"]), adapter.NOTE_SHOW_MAX_TEXT)
+
+    def test_note_show_handler_rejects_bad_note_id(self):
+        import json
+        out = json.loads(_run(adapter._misskey_note_show_handler({"note_id": "../api/i"})))
+        self.assertIn("error", out)
+
+    def test_note_show_handler_posts_without_token(self):
+        import json
+
+        class _Resp:
+            status = 200
+            body = json.dumps({
+                "id": "av3il1oh5l",
+                "user": {"id": "u1", "username": "alice", "host": None},
+                "text": "parent text",
+                "visibility": "public",
+            })
+
+            async def text(self):
+                return self.body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+        calls = []
+
+        class _Session:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            def post(self, url, json=None):
+                calls.append({"url": url, "json": dict(json or {})})
+                return _Resp()
+
+        def fake_secret(name, default=""):
+            return {"MISSKEY_INSTANCE_URL": "https://example.social"}.get(name, default)
+
+        with patch.object(adapter, "AIOHTTP_AVAILABLE", True), \
+                patch.object(adapter, "_get_scoped_secret", side_effect=fake_secret), \
+                patch.object(adapter.aiohttp, "ClientSession", _Session):
+            out = json.loads(_run(adapter._misskey_note_show_handler({"note_id": "av3il1oh5l"})))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["url"], "https://example.social/api/notes/show")
+        self.assertEqual(calls[0]["json"], {"noteId": "av3il1oh5l"})
+        self.assertNotIn("i", calls[0]["json"])
+        self.assertEqual(out["text"], "parent text")
+        self.assertEqual(out["user"], "alice@example.social")
 
 
 if __name__ == "__main__":
