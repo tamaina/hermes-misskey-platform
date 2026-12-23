@@ -73,6 +73,8 @@ PUBLIC_CHAT_PREFIX = "pub:"
 NOTE_SHOW_TOOL = "misskey_note_show"
 NOTE_SHOW_TOOLSET = "misskey"
 NOTE_SHOW_MAX_TEXT = 4000
+# Per-ancestor text cap when a new thread's first turn inlines the reply chain (oldest → newest).
+_REPLY_CONTEXT_MAX_TEXT = 500
 PUBLIC_REPLY_TOOLSETS = ["web", "vision", "todo", "skills", "no_mcp", NOTE_SHOW_TOOLSET]
 PUBLIC_REPLY_TOOLS = frozenset({
     "web_search", "web_extract", "vision_analyze", "todo_list", "skills_list", NOTE_SHOW_TOOL,
@@ -617,6 +619,62 @@ class MisskeyAdapter(BasePlatformAdapter):
         ids = " → ".join(str(n.get("id") or "?") for n in reversed(chain))
         return f"[Misskey reply chain — ancestor note ids, oldest first: {ids}]"
 
+    def _format_reply_chain_context(self, chain: List[Dict[str, Any]], *, public_only: bool = False) -> str:
+        """Ancestor note texts for the first turn of a thread (oldest → newest).
+
+        Only used when the gateway has no session yet for this thread: the model otherwise has to
+        look ancestors up itself (misskey_note_show), which it often skips. In a public reply
+        session only public ancestors are inlined so a non-public note cannot leak into a public answer.
+        """
+        if not chain:
+            return ""
+        lines: List[str] = []
+        for n in reversed(chain):
+            visibility = str(n.get("visibility") or "")
+            if public_only and visibility and visibility != "public":
+                continue
+            nid = str(n.get("id") or "?")
+            user = n.get("user") if isinstance(n.get("user"), dict) else {}
+            acct = _acct_of(user, self._instance_host) or str(n.get("userId") or "")
+            text = str(n.get("text") or "").strip()
+            if len(text) > _REPLY_CONTEXT_MAX_TEXT:
+                text = text[:_REPLY_CONTEXT_MAX_TEXT] + "…"
+            head = f"- {nid} @{acct}" if acct else f"- {nid}"
+            cw = str(n.get("cw") or "").strip()
+            if cw:
+                head += f" [cw: {cw}]"
+            lines.append(f"{head}: {text}" if text else f"{head}: (no text)")
+        if not lines:
+            return ""
+        return "[Misskey reply chain — ancestor notes, oldest first]\n" + "\n".join(lines)
+
+    def _session_key_for(self, source: Any) -> str:
+        """Gateway session key for *source* (same shape as ``gateway.session.build_session_key``)."""
+        try:
+            from gateway.session import build_session_key
+            key = build_session_key(source)
+            if key:
+                return str(key)
+        except Exception:
+            pass
+        platform = getattr(source, "platform", "") or "misskey"
+        platform = getattr(platform, "value", platform)
+        parts = ["agent:main", str(platform), str(getattr(source, "chat_type", "") or "")]
+        chat_id = str(getattr(source, "chat_id", "") or "")
+        thread_id = str(getattr(source, "thread_id", "") or "")
+        if chat_id:
+            parts.append(chat_id)
+        if thread_id:
+            parts.append(thread_id)
+        return ":".join(parts)
+
+    def _is_new_thread_session(self, source: Any) -> bool:
+        """True when the routing index has no session for this source yet (first turn of a thread)."""
+        key = self._session_key_for(source)
+        if not key:
+            return False
+        return key not in _sessions_index()["keys"]
+
     @staticmethod
     def _message_type_for(media_types: List[str], has_text: bool) -> MessageType:
         if has_text or not media_types:
@@ -717,7 +775,17 @@ class MisskeyAdapter(BasePlatformAdapter):
             quote_files = quote_note.get("files") if isinstance(quote_note.get("files"), list) else []
         # Never prepend the chain block to a slash command: the gateway recognises a command only
         # when the text starts with "/", and "/approve" in a reply must reach the approval handler.
-        chain_block = self._format_reply_chain(chain) if not text.startswith("/") else ""
+        chain_block = ""
+        if chain and not text.startswith("/"):
+            if self._is_new_thread_session(source):
+                # First turn of a thread: inline the ancestors' text so the model does not have to
+                # call misskey_note_show (it often answers without looking them up).
+                chain_block = (
+                    self._format_reply_chain_context(chain, public_only=is_public_note)
+                    or self._format_reply_chain(chain)
+                )
+            else:
+                chain_block = self._format_reply_chain(chain)
         had_text = bool(text)
         text, media_urls, media_types, media_filenames, media_inlined = await self._prepare_attachments(files_raw + quote_files, text)
         if chain_block:
@@ -987,7 +1055,7 @@ class MisskeyAdapter(BasePlatformAdapter):
 
 # ── Plugin registration helpers ─────────────────────────────────────────────
 
-_SESSION_INDEX_CACHE: Dict[str, Any] = {"sig": None, "public": {}}
+_SESSION_INDEX_CACHE: Dict[str, Any] = {"sig": None, "public": {}, "keys": set()}
 
 
 def _sessions_index_path() -> Path:
@@ -1002,35 +1070,43 @@ def _sessions_index_path() -> Path:
     return Path(home) / "sessions" / "sessions.json"
 
 
+def _sessions_index() -> Dict[str, Any]:
+    """Parsed routing index, cached by file mtime/size: {"public": {session_id: bool}, "keys": set(session_key)}."""
+    path = _sessions_index_path()
+    try:
+        st = path.stat()
+    except OSError:
+        return {"public": {}, "keys": set()}
+    sig = (str(path), st.st_mtime_ns, st.st_size)
+    if _SESSION_INDEX_CACHE["sig"] == sig:
+        return {"public": _SESSION_INDEX_CACHE["public"], "keys": _SESSION_INDEX_CACHE["keys"]}
+    public: Dict[str, bool] = {}
+    keys: set = set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"public": {}, "keys": set()}
+    if isinstance(data, dict):
+        for key, entry in data.items():
+            if not isinstance(key, str) or not isinstance(entry, dict):
+                continue
+            keys.add(key)
+            sid = str(entry.get("session_id") or "")
+            if sid:
+                public[sid] = (":misskey:channel:" in key) or (f":misskey:dm:{PUBLIC_CHAT_PREFIX}" in key)
+    _SESSION_INDEX_CACHE["sig"] = sig
+    _SESSION_INDEX_CACHE["public"] = public
+    _SESSION_INDEX_CACHE["keys"] = keys
+    return {"public": public, "keys": keys}
+
+
 def _public_session_map() -> Dict[str, bool]:
     """session_id -> True when the gateway session key is a public (channel-scope) Misskey chat.
 
     The adapter cannot see the gateway's session_id when it builds the event, so the
     ``pre_tool_call`` guard resolves it through the routing index (cached by file mtime/size).
     """
-    path = _sessions_index_path()
-    try:
-        st = path.stat()
-    except OSError:
-        return {}
-    sig = (str(path), st.st_mtime_ns, st.st_size)
-    if _SESSION_INDEX_CACHE["sig"] == sig:
-        return _SESSION_INDEX_CACHE["public"]
-    public: Dict[str, bool] = {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if isinstance(data, dict):
-        for key, entry in data.items():
-            if not isinstance(key, str) or not isinstance(entry, dict):
-                continue
-            sid = str(entry.get("session_id") or "")
-            if sid:
-                public[sid] = (":misskey:channel:" in key) or (f":misskey:dm:{PUBLIC_CHAT_PREFIX}" in key)
-    _SESSION_INDEX_CACHE["sig"] = sig
-    _SESSION_INDEX_CACHE["public"] = public
-    return public
+    return _sessions_index()["public"]
 
 
 def _public_tool_allowed(tool_name: str, args: Dict[str, Any]) -> bool:

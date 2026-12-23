@@ -313,13 +313,110 @@ class MisskeyAdapterTests(unittest.TestCase):
             "replyId": "n2",
             "visibleUserIds": ["botid001", "userid002"],
         }
-        _run(self.mk._handle_note_event(note, event="reply"))
+        existing = {"public": {}, "keys": {"agent:main:misskey:dm:user:userid002:n1"}}
+        with patch.object(adapter, "_sessions_index", return_value=existing):
+            _run(self.mk._handle_note_event(note, event="reply"))
         ev = self.mk.handle_message.await_args.args[0]
         self.assertIn("[Misskey reply chain — ancestor note ids, oldest first: n1 → n2]", ev.text)
         self.assertNotIn("最初の投稿", ev.text)
         self.assertNotIn("それに返信", ev.text)
         self.assertIn("最新のリプライ", ev.text)
         self.assertEqual(ev.reply_to_message_id, "n2")
+
+    def test_note_reply_chain_inlines_ancestor_text_on_new_session(self):
+        parents = {
+            "n1": {"id": "n1", "userId": "userid003",
+                   "user": {"id": "userid003", "username": "bob", "host": None}, "text": "最初の投稿"},
+            "n2": {"id": "n2", "userId": "userid002",
+                   "user": {"id": "userid002", "username": "alice", "host": None},
+                   "text": "それに返信", "replyId": "n1"},
+        }
+
+        async def fake_api(endpoint, body=None):
+            if endpoint == "notes/show":
+                return parents.get(body["noteId"])
+            return {}
+
+        self.mk._api = fake_api
+        note = {
+            "id": "n3",
+            "userId": "userid002",
+            "user": {"id": "userid002", "username": "alice", "host": None},
+            "visibility": "specified",
+            "text": "最新のリプライ",
+            "replyId": "n2",
+            "visibleUserIds": ["botid001", "userid002"],
+        }
+        with patch.object(adapter, "_sessions_index", return_value={"public": {}, "keys": set()}):
+            _run(self.mk._handle_note_event(note, event="reply"))
+        ev = self.mk.handle_message.await_args.args[0]
+        self.assertIn("[Misskey reply chain — ancestor notes, oldest first]", ev.text)
+        self.assertIn("- n1 @bob@example.social: 最初の投稿", ev.text)
+        self.assertIn("- n2 @alice@example.social: それに返信", ev.text)
+        self.assertLess(ev.text.index("- n1 "), ev.text.index("- n2 "))
+        self.assertIn("最新のリプライ", ev.text)
+
+    def test_public_session_does_not_inline_non_public_ancestor(self):
+        mk = self._fresh({"token": "t", "instance_url": "https://example.social",
+                          "allowed_users": ["alice@example.social"], "listen_mentions": True})
+        mk._me_id = "botid001"
+        mk._instance_host = "example.social"
+        parents = {
+            "p1": {"id": "p1", "userId": "userid002",
+                   "user": {"id": "userid002", "username": "alice", "host": None},
+                   "visibility": "specified", "text": "内緒の話"},
+            "p2": {"id": "p2", "userId": "userid002",
+                   "user": {"id": "userid002", "username": "alice", "host": None},
+                   "visibility": "public", "text": "公開の親", "replyId": "p1"},
+        }
+
+        async def fake_api(endpoint, body=None):
+            if endpoint == "notes/show":
+                return parents.get(body["noteId"])
+            return {}
+
+        mk._api = fake_api
+        note = {
+            "id": "p3",
+            "userId": "userid002",
+            "user": {"id": "userid002", "username": "alice", "host": None},
+            "visibility": "public",
+            "text": "@bot これは何？",
+            "replyId": "p2",
+        }
+        with patch.object(adapter, "_sessions_index", return_value={"public": {}, "keys": set()}):
+            _run(mk._handle_note_event(note, event="reply"))
+        ev = mk.handle_message.await_args.args[0]
+        self.assertIn("公開の親", ev.text)
+        self.assertNotIn("内緒の話", ev.text)
+
+    def test_note_reply_chain_long_ancestor_text_is_truncated(self):
+        parents = {
+            "n1": {"id": "n1", "userId": "userid002",
+                   "user": {"id": "userid002", "username": "alice", "host": None},
+                   "text": "あ" * (adapter._REPLY_CONTEXT_MAX_TEXT + 100)},
+        }
+
+        async def fake_api(endpoint, body=None):
+            if endpoint == "notes/show":
+                return parents.get(body["noteId"])
+            return {}
+
+        self.mk._api = fake_api
+        note = {
+            "id": "n2",
+            "userId": "userid002",
+            "user": {"id": "userid002", "username": "alice", "host": None},
+            "visibility": "specified",
+            "text": "返信",
+            "replyId": "n1",
+            "visibleUserIds": ["botid001", "userid002"],
+        }
+        with patch.object(adapter, "_sessions_index", return_value={"public": {}, "keys": set()}):
+            _run(self.mk._handle_note_event(note, event="reply"))
+        ev = self.mk.handle_message.await_args.args[0]
+        self.assertIn("あ" * adapter._REPLY_CONTEXT_MAX_TEXT + "…", ev.text)
+        self.assertNotIn("あ" * (adapter._REPLY_CONTEXT_MAX_TEXT + 1), ev.text)
 
     def test_note_without_parent_starts_new_thread(self):
         note = {
