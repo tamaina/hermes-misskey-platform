@@ -51,6 +51,8 @@ Then set the environment variables below (e.g. in the Hermes `.env` file) and re
 | `MISSKEY_HOME_CHANNEL` | no | Target for cron / notification delivery: `chat:<userId>` (chat) or `user:<userId>` (direct note). |
 | `MISSKEY_HOME_CHANNEL_NAME` | no | Display name for the home channel. |
 | `MISSKEY_MAX_NOTE_LENGTH` | no | Override note character limit (default: instance `maxNoteTextLength`, else 3000). |
+| `MISSKEY_REACTIONS` | no | `true` (default) to react 👀 while working and ✅/❌ on completion; `false` disables reactions. |
+| `MISSKEY_REACTION_DELAY` | no | Seconds a turn must run before 👀 is added (default `1`; `0` = add immediately on every turn). Turns that finish sooner get no reaction at all (no ✅/❌ either). |
 
 Example:
 

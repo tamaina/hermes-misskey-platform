@@ -241,6 +241,17 @@ class MisskeyAdapter(BasePlatformAdapter):
             extra.get("reactions", _get_scoped_secret("MISSKEY_REACTIONS", "true"))
         )
         self._note_reactions_ok = True  # flips off if the token lacks write:reactions
+        # Only react (👀 / ✅ / ❌) when a turn takes at least this many seconds.
+        # 0 = react immediately on every turn (old behaviour).
+        raw_delay = extra.get("reaction_delay", _get_scoped_secret("MISSKEY_REACTION_DELAY", ""))
+        try:
+            self._reaction_delay = max(0.0, float(raw_delay)) if str(raw_delay).strip() != "" else 1.0
+        except (TypeError, ValueError):
+            self._reaction_delay = 1.0
+        # message_id -> "pending" (timer armed) | "added" (👀 is on the message)
+        self._react_state: Dict[str, str] = {}
+        self._react_lock = asyncio.Lock()
+        self._react_tasks: Dict[str, asyncio.Task] = {}
         self._instant_ack = _truthy(
             extra.get("instant_ack", _get_scoped_secret("MISSKEY_INSTANT_ACK", "false"))
         )
@@ -892,18 +903,57 @@ class MisskeyAdapter(BasePlatformAdapter):
             else:
                 logger.debug("[%s] reaction failed: %s", self.name, msg[:200])
 
+    def _prune_react_state(self) -> None:
+        if len(self._react_state) > 500:
+            for k in list(self._react_state)[:250]:
+                self._react_state.pop(k, None)
+
+    async def _eyes_after_delay(self, mid: str) -> None:
+        """Arm the 👀 reaction: add it only if the turn is still running after the delay."""
+        try:
+            await asyncio.sleep(self._reaction_delay)
+        except asyncio.CancelledError:
+            return
+        try:
+            async with self._react_lock:
+                if self._react_state.get(mid) != "pending":
+                    return  # the turn already finished: leave the message untouched
+                await self._react(mid, "\U0001f440", add=True)
+                self._react_state[mid] = "added"
+        finally:
+            self._react_tasks.pop(mid, None)
+
     async def on_processing_start(self, event: MessageEvent) -> None:
-        if self._reactions_enabled and event.message_id:
-            await self._react(str(event.message_id), "\U0001f440", add=True)
+        if not self._reactions_enabled or not event.message_id:
+            return
+        mid = str(event.message_id)
+        if self._reaction_delay <= 0:
+            async with self._react_lock:
+                await self._react(mid, "\U0001f440", add=True)
+                self._react_state[mid] = "added"
+            self._prune_react_state()
+            return
+        self._react_state[mid] = "pending"
+        self._prune_react_state()
+        try:
+            self._react_tasks[mid] = asyncio.create_task(self._eyes_after_delay(mid))
+        except RuntimeError:  # no running loop: fall back to reacting right away
+            await self._react(mid, "\U0001f440", add=True)
+            self._react_state[mid] = "added"
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         if not self._reactions_enabled or not event.message_id:
             return
         mid = str(event.message_id)
-        await self._react(mid, "\U0001f440", add=False)
-        if outcome == ProcessingOutcome.CANCELLED:
-            return
-        await self._react(mid, "\u2705" if outcome == ProcessingOutcome.SUCCESS else "\u274c", add=True)
+        async with self._react_lock:
+            state = self._react_state.pop(mid, None)
+            if state != "added":
+                # 👀 was never added (turn finished within the delay): no ✅/❌ either.
+                return
+            await self._react(mid, "\U0001f440", add=False)
+            if outcome == ProcessingOutcome.CANCELLED:
+                return
+            await self._react(mid, "\u2705" if outcome == ProcessingOutcome.SUCCESS else "\u274c", add=True)
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         """Misskey has no general typing indicator for notes; chat typing is unsupported here."""
@@ -1126,7 +1176,7 @@ def register(ctx) -> None:
             "light Markdown plus MFM, but tables are NOT supported; plain text "
             "works best (load the misskey-mfm skill for MFM syntax). Keep replies short: long replies are split to the "
             "instance's note/chat character limit. A 👀 reaction is added to the "
-            "user's message while you work and ✅ when you finish; do not mention it. "
+            "user's message only if you are still working after a short delay, and ✅ when you finish; do not mention it. "
             "You are either in a direct message/personal chat or replying to a public note; "
             "the conversation context says which. Reply in the user's language."
         ),

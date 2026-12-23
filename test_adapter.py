@@ -64,6 +64,7 @@ class MisskeyAdapterTests(unittest.TestCase):
     def test_processing_reactions_chat(self):
         from gateway.platforms.event import ProcessingOutcome
         mk = self.mk
+        mk._reaction_delay = 0  # immediate reactions (old behaviour)
         mk._api = AsyncMock(return_value=None)
         _run(mk._handle_chat_message({
             "id": "c1", "fromUserId": "userid002",
@@ -78,6 +79,51 @@ class MisskeyAdapterTests(unittest.TestCase):
             ("chat/messages/unreact", "\U0001f440"),
             ("chat/messages/react", "\u2705"),
         ])
+
+    def test_delayed_reactions_skipped_for_fast_turn(self):
+        from gateway.platforms.event import ProcessingOutcome
+        mk = self.mk
+        mk._reaction_delay = 0.05
+        mk._api = AsyncMock(return_value=None)
+        _run(mk._handle_chat_message({
+            "id": "c2", "fromUserId": "userid002",
+            "fromUser": {"id": "userid002", "username": "alice", "host": None}, "text": "hi",
+        }))
+        ev = SimpleNamespace(message_id="c2")
+
+        async def fast():
+            await mk.on_processing_start(ev)
+            await mk.on_processing_complete(ev, ProcessingOutcome.SUCCESS)
+            await asyncio.sleep(0.1)  # let the armed timer wake up and bail out
+
+        _run(fast())
+        mk._api.assert_not_called()
+        self.assertNotIn("c2", mk._react_state)
+
+    def test_delayed_reactions_added_for_slow_turn(self):
+        from gateway.platforms.event import ProcessingOutcome
+        mk = self.mk
+        mk._reaction_delay = 0.02
+        mk._api = AsyncMock(return_value=None)
+        _run(mk._handle_chat_message({
+            "id": "c3", "fromUserId": "userid002",
+            "fromUser": {"id": "userid002", "username": "alice", "host": None}, "text": "hi",
+        }))
+        ev = SimpleNamespace(message_id="c3")
+
+        async def slow():
+            await mk.on_processing_start(ev)
+            await asyncio.sleep(0.06)
+            await mk.on_processing_complete(ev, ProcessingOutcome.SUCCESS)
+
+        _run(slow())
+        calls = [(c.args[0], c.args[1]["reaction"]) for c in mk._api.await_args_list]
+        self.assertEqual(calls, [
+            ("chat/messages/react", "\U0001f440"),
+            ("chat/messages/unreact", "\U0001f440"),
+            ("chat/messages/react", "\u2705"),
+        ])
+        self.assertNotIn("c3", mk._react_state)
 
     def test_reactions_can_be_disabled(self):
         mk = self.mk
