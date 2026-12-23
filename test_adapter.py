@@ -275,6 +275,59 @@ class MisskeyAdapterTests(unittest.TestCase):
         self.assertIn("最新のリプライ", ev.text)
         self.assertEqual(ev.reply_to_message_id, "n2")
 
+    def test_note_reply_without_bot_ancestor_starts_new_thread(self):
+        parents = {
+            "n1": {"id": "n1", "userId": "userid003",
+                   "user": {"id": "userid003", "username": "bob", "host": None}, "text": "最初の投稿"},
+            "n2": {"id": "n2", "userId": "userid002",
+                   "user": {"id": "userid002", "username": "alice", "host": None},
+                   "text": "それに返信", "replyId": "n1"},
+        }
+
+        async def fake_api(endpoint, body=None):
+            if endpoint == "notes/show":
+                return parents.get(body["noteId"])
+            return {}
+
+        self.mk._api = fake_api
+        note = {
+            "id": "n3",
+            "userId": "userid002",
+            "user": {"id": "userid002", "username": "alice", "host": None},
+            "visibility": "specified",
+            "text": "最新のリプライ",
+            "replyId": "n2",
+            "visibleUserIds": ["botid001", "userid002"],
+        }
+        _run(self.mk._handle_note_event(note, event="reply"))
+        ev = self.mk.handle_message.await_args.args[0]
+        self.assertEqual(ev.source.thread_id, "n1")
+
+    def test_note_reply_in_bot_thread_keeps_session(self):
+        parents = {
+            "b1": {"id": "b1", "userId": "botid001",
+                   "user": {"id": "botid001", "username": "bot", "host": None}, "text": "ボットの返信"},
+        }
+
+        async def fake_api(endpoint, body=None):
+            if endpoint == "notes/show":
+                return parents.get(body["noteId"])
+            return {}
+
+        self.mk._api = fake_api
+        note = {
+            "id": "n4",
+            "userId": "userid002",
+            "user": {"id": "userid002", "username": "alice", "host": None},
+            "visibility": "specified",
+            "text": "ボットへの返信",
+            "replyId": "b1",
+            "visibleUserIds": ["botid001", "userid002"],
+        }
+        _run(self.mk._handle_note_event(note, event="reply"))
+        ev = self.mk.handle_message.await_args.args[0]
+        self.assertIsNone(ev.source.thread_id)
+
     def test_note_quote_includes_quoted_text_and_attachment(self):
         quoted = {
             "id": "q1",

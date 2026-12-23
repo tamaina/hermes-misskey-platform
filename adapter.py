@@ -670,6 +670,18 @@ class MisskeyAdapter(BasePlatformAdapter):
             "public": is_public_note,
         }
 
+        reply_id = str(note.get("replyId") or "") or None
+        chain = await self._fetch_reply_chain(note) if reply_id else []
+        # A reply that is not part of a thread with the bot is a fresh conversation: key its
+        # session on the thread root note so it does not get mixed into the user's ongoing chat.
+        thread_id: Optional[str] = None
+        if reply_id and not any(
+            str(n.get("userId") or (n.get("user") or {}).get("id") or "") == self._me_id
+            for n in chain
+        ):
+            root = chain[-1] if chain else None
+            thread_id = str((root or {}).get("id") or reply_id)
+
         source = self.build_source(
             chat_id=chat_id,
             chat_name=acct,
@@ -678,6 +690,7 @@ class MisskeyAdapter(BasePlatformAdapter):
             user_name=str(user.get("name") or user.get("username") or acct),
             user_id_alt=user_id or None,
             message_id=note_id or None,
+            thread_id=thread_id,
         )
         # Quote (renote) → quoted note's text + attachments; reply → ancestor chain as context.
         quote_note = quoted
@@ -690,8 +703,6 @@ class MisskeyAdapter(BasePlatformAdapter):
             q_uid = str(quote_note.get("userId") or q_user.get("id") or "")
             quote_own = bool(self._me_id and q_uid == self._me_id)
             quote_files = quote_note.get("files") if isinstance(quote_note.get("files"), list) else []
-        reply_id = str(note.get("replyId") or "") or None
-        chain = await self._fetch_reply_chain(note) if reply_id else []
         # Never prepend the chain block to a slash command: the gateway recognises a command only
         # when the text starts with "/", and "/approve" in a reply must reach the approval handler.
         chain_block = self._format_reply_chain(chain) if not text.startswith("/") else ""
